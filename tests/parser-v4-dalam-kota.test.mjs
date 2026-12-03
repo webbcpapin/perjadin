@@ -30,6 +30,31 @@ function load(file) {
 }
 
 const { parseEPerjadinV3 } = load(path.join(root, 'v3/parserV3.ts'));
+const { getSaveIssue } = load(path.join(root, 'v3/saveValidation.ts'));
+
+test('Draft can be saved without expenses, cost details or an account', () => {
+  const draft = parseEPerjadinV3(`Detail Pertanggungjawaban
+Nama Kegiatan
+Kegiatan Uji Draft
+ID Kegiatan
+uji-draft
+Nomor ST
+ST-1/KBC.0503/2026
+Ringkasan
+Pelaksana SPD
+Pegawai Uji
+Nomor SPD
+SPD-1/636722-2026`);
+
+  assert.equal(draft.totalPengeluaranRiil, 0);
+  assert.equal(draft.components.length, 0);
+  assert.equal(getSaveIssue(draft, true, false, 0, 0), '');
+  assert.match(getSaveIssue({ ...draft, nomorSPD: '' }, true, false, 0, 0), /Nomor SPD/);
+  assert.match(getSaveIssue(draft, false, false, 0, 0), /akun anggaran/);
+  assert.match(getSaveIssue(draft, false, true, 0, 0), /Rp0/);
+  assert.match(getSaveIssue(draft, false, true, 120000, 120000), /Komponen biaya/);
+  assert.match(getSaveIssue({ ...draft, components: [{}] }, false, true, 120000, 1000), /belum sesuai/);
+});
 
 const sample = `Detail Pertanggungjawaban
 Nama Kegiatan

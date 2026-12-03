@@ -4,6 +4,7 @@ import '../index.css';
 import { budgetAccounts, findBudgetAccount } from '../data/perjadinAccounts';
 import { inferDestinationFromGeotags, selectRequiredGeotagPoints } from '../utils/geotagRules';
 import { parseEPerjadinV3 } from './parserV3';
+import { getSaveIssue } from './saveValidation';
 import DashboardV4 from './DashboardV4';
 import BatchImportV2 from './BatchImportV2';
 import GoogleLoginV5 from './GoogleLoginV5';
@@ -13,6 +14,7 @@ const DEFAULT_WEBAPP_URL =
 const WEBAPP_STORAGE_KEY = 'eperjadin_webapp_url_v5';
 const STATUS_PERTANGGUNGJAWABAN = [
   'Belum Lengkap',
+  'Draft',
   'Sudah Kirim',
   'Proses Pencairan',
   'Selesai Pencairan',
@@ -84,7 +86,9 @@ export default function AppV3() {
   const sourceTotal = parsed?.totalPengeluaranRiil || totalKomponenDikirim || 0;
   const componentDelta = sourceTotal - totalKomponenDikirim;
   const uangHarian = parsed?.components.find((item) => /^Uang Harian\b/i.test(item.nama))?.nilaiRiil || 0;
-  const ready = Boolean(parsed?.idKegiatan && parsed?.nomorST && parsed?.peserta && parsed?.nomorSPD && sourceTotal > 0 && parsed.components.length > 0 && Math.abs(componentDelta) < 1 && account);
+  const isDraft = statusPJ === 'Draft';
+  const saveIssue = getSaveIssue(parsed, isDraft, Boolean(account), sourceTotal, componentDelta);
+  const ready = !saveIssue;
 
   async function validateConnection() {
     const url = endpoint.trim();
@@ -120,12 +124,7 @@ export default function AppV3() {
   }
 
   async function save() {
-    if (!parsed) return setMessage('Data belum terbaca. Paste Detail Pertanggungjawaban ePerjadin terlebih dahulu.');
-    if (!account) return setMessage('Akun belum teridentifikasi. Pilih akun yang benar sebelum menyimpan.');
-    if (!parsed.nomorSPD) return setMessage('Nomor SPD belum terbaca. Data tidak disimpan.');
-    if (!sourceTotal) return setMessage('Total Pengeluaran Riil belum terbaca. Data tidak disimpan.');
-    if (!parsed.components.length) return setMessage('Komponen biaya belum terbaca. Perbaiki data parsing sebelum menyimpan.');
-    if (Math.abs(componentDelta) >= 1) return setMessage('Total komponen belum sesuai dengan Total Pengeluaran Riil. Data tidak disimpan.');
+    if (!parsed || saveIssue) return setMessage(saveIssue);
 
     const points = geotag?.points || {};
     const detailGeotag = parsed.geotags
@@ -155,9 +154,9 @@ export default function AppV3() {
       menginap: parsed.menginap,
       uangMuka: parsed.uangMuka,
       totalPengeluaranRiil: sourceTotal,
-      kodeAkun: account.kode,
-      namaAkun: account.nama,
-      statusPJ,
+      kodeAkun: account?.kode ?? '',
+      namaAkun: account?.nama ?? '',
+      statusPJ: isDraft ? 'Belum Lengkap' : statusPJ,
       statusGeotag: geotag?.status || 'Belum Dinilai',
       start: points.start ? `${points.start.hariTanggal} ${points.start.waktuTagging} ${points.start.wilayahTagging}` : '',
       clockIn: points.clockIn ? `${points.clockIn.hariTanggal} ${points.clockIn.waktuTagging} ${points.clockIn.wilayahTagging}` : '',
@@ -283,10 +282,10 @@ export default function AppV3() {
                 <option value="">Pilih akun, jangan gunakan akun otomatis</option>
                 {budgetAccounts.map((item) => <option key={item.kode} value={item.kode}>{item.nama}</option>)}
               </select>
-              {!account && parsed && <p className="mt-2 text-xs text-amber-700">Kode akun tidak ada pada hasil copy. Pilih akun secara manual.</p>}
+              {!account && parsed && <p className="mt-2 text-xs text-amber-700">{isDraft ? 'Akun anggaran boleh dikosongkan untuk Draft.' : 'Kode akun tidak ada pada hasil copy. Pilih akun secara manual.'}</p>}
               <label className="mt-3 block text-xs font-medium text-slate-600">Status Pertanggungjawaban</label>
               <select value={statusPJ} onChange={(e) => setStatusPJ(e.target.value as StatusPertanggungjawaban)} className="mt-1 w-full rounded-md border px-3 py-2 text-sm">
-                {STATUS_PERTANGGUNGJAWABAN.map((status) => <option key={status}>{status}</option>)}
+                {STATUS_PERTANGGUNGJAWABAN.map((status) => <option key={status} value={status}>{status === 'Draft' ? 'Draft (Belum Lengkap)' : status}</option>)}
               </select>
             </section>
           </aside>
@@ -305,7 +304,7 @@ export default function AppV3() {
               <div className="mb-3 flex items-center justify-between gap-3">
                 <h2 className="font-semibold">Komponen Biaya</h2>
                 <span className={`rounded-full px-3 py-1 text-xs font-medium ${Math.abs(componentDelta) < 1 ? 'bg-emerald-50 text-emerald-700' : 'bg-amber-50 text-amber-700'}`}>
-                  {Math.abs(componentDelta) < 1 ? 'Total komponen sesuai' : `Selisih ${rupiah(componentDelta)}`}
+                  {isDraft ? 'Draft' : Math.abs(componentDelta) < 1 ? 'Total komponen sesuai' : `Selisih ${rupiah(componentDelta)}`}
                 </span>
               </div>
               {parsed.components.length ? (
@@ -353,11 +352,11 @@ export default function AppV3() {
               {ready ? <CheckCircle2 className="mt-0.5 h-5 w-5 text-emerald-600" /> : <ShieldAlert className="mt-0.5 h-5 w-5 text-amber-600" />}
               <div>
                 <p className="text-sm font-semibold">{ready ? 'Data siap disimpan' : 'Lengkapi data terlebih dahulu'}</p>
-                <p className="text-xs text-slate-500">Nomor SPD, total pengeluaran, dan akun wajib tersedia. Seluruh komponen biaya disimpan terpisah.</p>
+                <p className="text-xs text-slate-500">{saveIssue || (isDraft ? 'Draft dicatat untuk monitoring sebagai Belum Lengkap.' : 'Seluruh komponen biaya disimpan terpisah.')}</p>
               </div>
             </div>
             <button onClick={() => void save()} disabled={!ready || saving} className="inline-flex items-center justify-center gap-2 rounded-lg bg-blue-700 px-5 py-2.5 text-sm font-semibold text-white disabled:cursor-not-allowed disabled:bg-slate-300">
-              <Save className="h-4 w-4" />{saving ? 'Menyimpan...' : 'Simpan ke Master E-Perjadin V4'}
+              <Save className="h-4 w-4" />{saving ? 'Menyimpan...' : isDraft ? 'Simpan Draft ke Master' : 'Simpan ke Master E-Perjadin V4'}
             </button>
           </div>
           {message && <p className="mt-3 rounded-md bg-blue-50 p-3 text-sm text-blue-800">{message}</p>}
