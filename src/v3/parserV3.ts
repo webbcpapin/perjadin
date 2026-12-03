@@ -3,7 +3,8 @@ import type { CostComponentV4, GeotagEntryV3, ParsedPerjadinV3, RouteV3 } from '
 const ACCOUNT_RE = /\b\d{6}\.\d{3}\.\d{6}(?:\.[A-Z0-9]+){3,15}\b/i;
 const DATE_NUMERIC_RE = /^\d{2}-\d{2}-\d{4}$/;
 const TIME_RE = /^\d{1,2}[:.]\d{2}$/;
-const COMPONENT_STATUS_RE = /^(Dikirim|Draft|Disetujui(?:\s+PPK)?|Ditolak(?:\s+PPK)?|Dibatalkan|Dibayar|Selesai|Menunggu(?:\s+Persetujuan)?(?:\s+PPK)?|Diajukan(?:\s+ke\s+PPK)?)$/i;
+const COMPONENT_STATUS_RE = /^(Dikirim|Draft|Draf|Belum (?:di)?kirim|Disetujui(?:\s+PPK)?|Ditolak(?:\s+PPK)?|Dibatalkan|Dibayar|Selesai|Menunggu(?:\s+Persetujuan)?(?:\s+PPK)?|Diajukan(?:\s+ke\s+PPK)?)$/i;
+const SPD_STATUS_LABEL = /^Status (?:SPD|Pertanggungjawaban|Pengajuan SPD)(?=\s*:|\s|$)/i;
 
 const FIELD_LABELS = [
   'Nama Kegiatan', 'Id Kegiatan', 'Nomor ST', 'Lampiran ST', 'Nomor Kegiatan',
@@ -39,6 +40,7 @@ function textLines(text: string) {
 function isFieldLabel(line: string) {
   const normalized = cleanMarkdown(line).replace(/:$/, '').trim();
   return FIELD_LABELS.some((label) => normalized.toLowerCase() === label.toLowerCase())
+    || SPD_STATUS_LABEL.test(normalized)
     || /^Rute\s+\d+$/i.test(normalized)
     || /^Pada Perjalanan Dinas ini terdapat\s+\d+\s+Rute$/i.test(normalized)
     || /^Komponen Biaya\b/i.test(normalized)
@@ -185,7 +187,8 @@ function normalizeComponentStatus(value: string) {
   if (/^Disetujui(?:\s+PPK)?$/i.test(status)) return 'Disetujui';
   if (/^Ditolak(?:\s+PPK)?$/i.test(status)) return 'Ditolak';
   if (/^Dikirim$/i.test(status)) return 'Dikirim';
-  if (/^Draft$/i.test(status)) return 'Draft';
+  if (/^Draf(?:t)?$/i.test(status)) return 'Draft';
+  if (/^Belum (?:di)?kirim$/i.test(status)) return 'Belum Dikirim';
   if (/^Dibatalkan$/i.test(status)) return 'Dibatalkan';
   if (/^Dibayar$/i.test(status)) return 'Dibayar';
   if (/^Selesai$/i.test(status)) return 'Selesai';
@@ -199,11 +202,13 @@ function parseComponents(lines: string[]): CostComponentV4[] {
     const route = lines[i].match(/^Rute\s+(\d+)$/i);
     if (route) nomorRute = Number(route[1]);
     if (!COMPONENT_STATUS_RE.test(lines[i])) continue;
+    if (SPD_STATUS_LABEL.test(lines[i - 1] || '')) continue;
 
     const status = normalizeComponentStatus(lines[i]);
     let name = '';
     for (let j = i - 1; j >= 0 && j >= i - 3; j--) {
       const candidate = cleanMarkdown(lines[j]);
+      if (SPD_STATUS_LABEL.test(candidate)) break;
       if (!candidate || COMPONENT_STATUS_RE.test(candidate) || /^Rp\s*/i.test(candidate)) continue;
       if (/^(No SPD|Nomor SPD|No Perjalanan|Menginap\?|Total Nilai Riil|Nilai SBM Awal|Total Nilai SBM|Ringkasan)$/i.test(candidate)) break;
       if (/^(Ya|Tidak|YaTidak)$/i.test(candidate)) continue;
@@ -220,14 +225,15 @@ function parseComponents(lines: string[]): CostComponentV4[] {
             nilaiRiil = parseRupiah(lines[k]);
             break;
           }
+          if (isFieldLabel(lines[k]) || COMPONENT_STATUS_RE.test(lines[k])) break;
         }
         break;
       }
-      if (COMPONENT_STATUS_RE.test(lines[j])) break;
+      if (COMPONENT_STATUS_RE.test(lines[j]) || isFieldLabel(lines[j])) break;
     }
 
-    if (nilaiRiil === undefined || !nomorRute) continue;
-    components.push({ nomorRute, nama: name, status, nilaiRiil });
+    if (!nomorRute || (nilaiRiil === undefined && status !== 'Draft' && status !== 'Belum Dikirim')) continue;
+    components.push({ nomorRute, nama: name, status, nilaiRiil: nilaiRiil ?? null });
   }
   return components;
 }
@@ -363,6 +369,14 @@ function normalizeDipa(value: string) {
   return value.replace(/[()]/g, '').trim();
 }
 
+function readSPDStatus(lines: string[]): ParsedPerjadinV3['statusSPD'] {
+  const status = valueAfterLabel(lines, SPD_STATUS_LABEL);
+  if (/^Draf(?:t)?$/i.test(status)) return 'Draft';
+  if (/^Belum (?:di)?kirim$/i.test(status)) return 'Belum Dikirim';
+  if (/^(?:Dikirim|Terkirim|Sudah (?:di)?kirim|Disetujui(?: PPK)?|Dibayar|Proses Pencairan|Selesai(?: Pencairan)?)$/i.test(status)) return 'Terkirim';
+  return '';
+}
+
 export function parseEPerjadinV3(text: string): ParsedPerjadinV3 | null {
   if (!text.trim()) return null;
   const lower = text.toLowerCase();
@@ -422,6 +436,7 @@ export function parseEPerjadinV3(text: string): ParsedPerjadinV3 | null {
     durasiHari: durationFromLabel || primaryRoute?.durasiHari || 1,
     menginap,
     statusUangHarian: uangHarian?.status || '',
+    statusSPD: readSPDStatus(lines),
     uangMuka: uangMuka ?? 0,
     uangMukaTerbaca: uangMuka !== undefined,
     totalResmiTerbaca: totalPengeluaranRiil !== undefined,

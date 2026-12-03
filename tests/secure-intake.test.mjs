@@ -4,10 +4,9 @@ import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import vm from 'node:vm';
 import { buildSync } from 'esbuild';
-import { synthetic } from './fixtures/synthetic.mjs';
+import { synthetic, syntheticDraft } from './fixtures/synthetic.mjs';
 
-const api = readFileSync(new URL('../Code_ePerjadin_V5_secure.gs', import.meta.url), 'utf8');
-const rsa = readFileSync(new URL('../apps-script-build/EperjadinRsa.gs', import.meta.url), 'utf8');
+const api = readFileSync(new URL('../apps-script-build/Code.gs', import.meta.url), 'utf8');
 const parser = buildSync({ entryPoints: ['src/v3/intake.ts'], bundle: true, write: false, format: 'cjs', platform: 'node' }).outputFiles[0].text;
 const imports = { exports: {} };
 vm.runInNewContext(parser, { module: imports, AbortSignal, TextEncoder, fetch: (...args) => globalThis.fetch(...args) });
@@ -71,8 +70,7 @@ function app() {
       }
     } } },
   });
-  vm.runInContext(rsa, sandbox, { displayErrors: false });
-  vm.runInContext(api, sandbox);
+  vm.runInContext(api, sandbox, { displayErrors: false });
   for (const [name, headers] of Object.entries(clean(vm.runInContext('INTAKE_SHEETS', sandbox)))) {
     const id = tables.length;
     const data = [headers];
@@ -101,7 +99,8 @@ test('parse input resmi, multirute, beberapa jam per hari, status dan alamat', (
   assert.equal(r.geotags[1].lokasiTagging, 'Alamat Sintetis B');
   assert.equal(r.routes[0].menginap, 'Tidak Terbaca');
   assert.equal(toISO('31 Februari 2026'), '');
-  assert.equal(parseSubmission(synthetic.replace('Total Pengeluaran Riil', 'Tidak terbaca')), null);
+  assert.equal(parseSubmission(synthetic.replace('Total Pengeluaran Riil', 'Tidak terbaca')).totalPengeluaranRiil, null);
+  assert.ok(review(synthetic.replace('Total Pengeluaran Riil', 'Tidak terbaca')).issue);
   assert.equal(parseSubmission(synthetic + '\nSPD-18/000000-2026'), null);
   assert.ok(review(synthetic.replace('Rp1.000.000,50', 'Rp1.000.005,50')).issue);
   assert.equal(model().presensiStatus, 'ada');
@@ -110,6 +109,64 @@ test('parse input resmi, multirute, beberapa jam per hari, status dan alamat', (
   assert.equal(parseSubmission(blank + '\nLog Data Presensi\nTidak ada data presensi').presensiStatus, 'kosong');
   const [draft] = readCollector(JSON.stringify({ records: [{ rawText: synthetic, sourceUrl: 'never sent' }], index: [{ employee: 'never sent' }] }));
   assert.deepEqual(clean(draft.record), r);
+});
+
+test('reads pending evidence without promoting draft values or assuming missing totals are zero', () => {
+  const parsed = review(syntheticDraft);
+  assert.equal(parsed.issue, '');
+  assert.equal(parsed.destination, 'review');
+  assert.equal(parsed.record.totalPengeluaranRiil, 160000);
+  assert.equal(parsed.record.components[0].status, 'Draft');
+  assert.equal(review(syntheticDraft.replace('\nDraft\n', '\nBelum Kirim\n')).record.components[0].status, 'Belum Dikirim');
+  const minimal = syntheticDraft.replace('\nUang Harian Dalam Kota\nDraft\nTotal Nilai Riil\nRp160.000,00', '')
+    .replace('\nUang Muka\nRp0,00\nTotal Pengeluaran Riil\nRp160.000,00', '')
+    .replace('Ringkasan\n', 'Ringkasan\nStatus SPD: Belum Kirim\n');
+  assert.deepEqual(clean(review(minimal)), {
+    record: { ...clean(parsed.record), components: [], statusSPD: 'Belum Dikirim', uangMuka: null, totalPengeluaranRiil: null },
+    issue: '', destination: 'review',
+  });
+  const missingComponentAmount = review(syntheticDraft.replace('Total Nilai Riil\nRp160.000,00', 'Total Nilai Riil\n-'));
+  assert.equal(missingComponentAmount.record.components[0].nilaiRiil, null);
+  assert.equal(missingComponentAmount.destination, 'review');
+  assert.equal(review(syntheticDraft.replace('Ringkasan\n', 'Ringkasan\nStatus SPD: Sudah Kirim\n')).destination, 'realization');
+  assert.ok(review(syntheticDraft.replace('Ringkasan\n', 'Ringkasan\nStatus SPD: Sudah Kirim\n')).issue);
+});
+
+test('stores draft and review revisions separately, accepts final later, and cannot reopen it', () => {
+  const a = app();
+  const r = clean(parseSubmission(syntheticDraft));
+  const reviewTab = a.tables.find((table) => table.name === 'EPERJADIN_TINJAU');
+  const outcome = a.post('submitParsedPerjadin', token(), [r]);
+  assert.equal(outcome.results[0].code, 'STORED_REVIEW');
+  assert.equal(a.writes[0].length, 2);
+  assert.equal(reviewTab.cell(1, 'Total Sumber Belum Final'), 160000);
+  assert.equal(reviewTab.cell(1, 'Nilai Komponen Draft'), 160000);
+  assert.equal(reviewTab.cell(1, 'Nilai Komponen Terkirim'), 0);
+  assert.equal(reviewTab.cell(1, 'Status Tinjauan'), 'Belum Final');
+  assert.ok(a.tables.slice(0, 4).every((table) => table.data.length === 1));
+  assert.ok(!JSON.stringify(outcome).includes(r.nip));
+  assert.equal(a.post('submitParsedPerjadin', token(), [r]).results[0].code, 'DUPLICATE');
+  const revised = { ...r, statusSPD: 'Belum Dikirim', components: [{ ...r.components[0], nilaiRiil: null }], totalPengeluaranRiil: null };
+  assert.equal(a.post('submitCollectorJson', token(), [revised]).results[0].code, 'STORED_REVIEW');
+  assert.equal(reviewTab.cell(2, 'Total Sumber Belum Final'), '');
+  assert.equal(reviewTab.cell(2, 'Nilai Komponen Draft'), '');
+  assert.equal(a.post('submitCollectorJson', token(), [r]).results[0].code, 'DUPLICATE');
+  const finalized = { ...r, statusSPD: 'Terkirim', components: [{ ...r.components[0], status: 'Dikirim' }] };
+  assert.equal(a.post('submitParsedPerjadin', token(), [finalized]).results[0].code, 'STORED');
+  assert.equal(a.tables[0].cell(1, 'Total Pengeluaran Riil'), 160000);
+  assert.equal(a.post('submitParsedPerjadin', token(), [finalized]).results[0].code, 'DUPLICATE');
+  assert.equal(a.post('submitParsedPerjadin', token(), [r]).results[0].code, 'ALREADY_RECORDED');
+  assert.equal(reviewTab.data.length, 3);
+});
+
+test('unexplained mismatch is rejected and an unavailable review tab does not block the rest of a batch', () => {
+  const a = app();
+  const r = clean(parseSubmission(syntheticDraft));
+  const mismatch = { ...r, statusSPD: 'Terkirim' };
+  assert.equal(a.post('submitParsedPerjadin', token(), [mismatch]).results[0].code, 'TOTAL_MISMATCH');
+  a.tables.pop();
+  const results = a.post('submitCollectorJson', token(), [r, model()]).results;
+  assert.deepEqual(results.map((x) => x.code), ['REVIEW_NOT_CONFIGURED', 'STORED']);
 });
 
 test('anonymous read, missing/forged/expired/wrong-audience token and forbidden user cannot access Sheets', () => {
@@ -214,7 +271,7 @@ test('frontend rejects unrecognized endpoints and malformed or legacy acknowledg
   assert.equal(stub.mock.callCount(), 0);
   await assert.rejects(post('submitParsedPerjadin', fixtureUrl, 'token', [r]), /UNAVAILABLE/);
   stub.mock.mockImplementation(async () => Response.json({
-    ok: true, protocol: 1, requestId, accepted: 1, skipped: 0, rejected: 0, results: [{ row: 1, status: 'accepted', code: 'STORED' }],
+    ok: true, protocol: 2, requestId, accepted: 1, skipped: 0, rejected: 0, results: [{ row: 1, status: 'accepted', code: 'STORED' }],
   }));
   const receipt = await post('submitParsedPerjadin', fixtureUrl, 'token', [r]);
   assert.equal(receipt.requestId, requestId);

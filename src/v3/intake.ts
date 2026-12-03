@@ -3,6 +3,7 @@ import { parseEPerjadinV3 } from './parserV3';
 export const MAX_BYTES = 750_000;
 export const MAX_BATCH = 20;
 export const MAX_TEXT = 200_000;
+const INTAKE_PROTOCOL = 2;
 export const validClientId = (value: string) => /^[a-z0-9-]{6,120}\.apps\.googleusercontent\.com$/i.test(value.trim());
 export type Action = 'verifyConnection' | 'submitParsedPerjadin' | 'submitCollectorJson';
 
@@ -21,7 +22,7 @@ export function parseSubmission(raw: string) {
   const unique = (pattern: RegExp) => new Set(Array.from(raw.matchAll(pattern), (match) => match[1].toUpperCase())).size <= 1;
   if (!unique(/\bid kegiatan\s*:?\s*([a-f0-9]{24})\b/gi) || !unique(/\b(SPD-\d+\/\d{6}-20\d{2})\b/gi)) return null;
   const r = parseEPerjadinV3(raw);
-  if (!r || !r.totalResmiTerbaca || !r.uangMukaTerbaca) return null;
+  if (!r) return null;
   const routes = r.routes.map((route) => ({
     nomorRute: route.nomorRute, tujuan: route.tujuan,
     tanggalMulai: toISO(route.tanggalMulai), tanggalSelesai: toISO(route.tanggalSelesai),
@@ -33,8 +34,9 @@ export function parseSubmission(raw: string) {
   }));
   const record = {
     idKegiatan: r.idKegiatan, nomorSPD: r.nomorSPD, nomorST: r.nomorST, namaKegiatan: r.namaKegiatan,
-    peserta: r.peserta, nip: r.nip, kodeAkun: r.kodeAkun, uangMuka: r.uangMuka,
-    totalPengeluaranRiil: r.totalPengeluaranRiil, jumlahRute: r.jumlahRute, routes,
+    peserta: r.peserta, nip: r.nip, kodeAkun: r.kodeAkun, statusSPD: r.statusSPD,
+    uangMuka: r.uangMukaTerbaca ? r.uangMuka : null,
+    totalPengeluaranRiil: r.totalResmiTerbaca ? r.totalPengeluaranRiil : null, jumlahRute: r.jumlahRute, routes,
     components: r.components.map((c) => ({ nomorRute: c.nomorRute, nama: c.nama, status: c.status, nilaiRiil: c.nilaiRiil })),
     presensiStatus: r.presensiStatus, geotags,
   };
@@ -42,22 +44,44 @@ export function parseSubmission(raw: string) {
 }
 
 export type Submission = NonNullable<ReturnType<typeof parseSubmission>>;
-export type DraftRow = { record: Submission | null; issue: string };
+type Destination = 'realization' | 'review';
+export type DraftRow = { record: Submission | null; issue: string; destination: Destination };
+
+const counted = /^(Dikirim|Disetujui(?: PPK)?|Dibayar|Selesai)$/i;
+const pending = /^(Draft|Belum Dikirim)$/;
+const voided = /^(Ditolak(?: PPK)?|Dibatalkan)$/i;
+
+function classifyFinance(record: Submission) {
+  const cent = (amount: number) => Math.round(amount * 100);
+  const sent = record.components.filter((c) => counted.test(c.status)).reduce((n, c) => n + cent(c.nilaiRiil ?? 0), 0);
+  const drafts = record.components.filter((c) => pending.test(c.status));
+  const draftTotal = drafts.reduce((n, c) => n + cent(c.nilaiRiil ?? 0), 0);
+  const source = record.totalPengeluaranRiil === null ? null : cent(record.totalPengeluaranRiil);
+  const review = record.statusSPD === 'Draft' || record.statusSPD === 'Belum Dikirim' ||
+    (!record.statusSPD && drafts.length > 0 && (
+      record.components.every((c) => pending.test(c.status) || voided.test(c.status)) ||
+      (draftTotal > 0 && drafts.every((c) => c.nilaiRiil !== null) && source === sent + draftTotal)
+    ));
+  return { review, source, sent };
+}
 
 export function review(raw: string): DraftRow {
   const record = raw.length <= MAX_TEXT ? parseSubmission(raw) : null;
+  const finance = record && classifyFinance(record);
+  const destination = finance?.review ? 'review' : 'realization';
   let issue = '';
   if (!record) issue = 'Ringkasan SPD atau nominal resmi tidak terbaca.';
   else if (!/^[a-f0-9]{24}$/i.test(record.idKegiatan) || !/^SPD-\d+\/\d{6}-20\d{2}$/i.test(record.nomorSPD) ||
       !record.peserta || !/^\d{18}$/.test(record.nip) || !record.nomorST || !record.namaKegiatan) issue = 'Identitas SPD belum lengkap.';
   else if (!record.routes.length || record.routes.length !== record.jumlahRute ||
       record.routes.some((r) => !r.tujuan || !r.tanggalMulai || !r.tanggalSelesai)) issue = 'Rute atau tanggal belum lengkap.';
-  else if (!record.components.length) issue = 'Komponen biaya tidak terbaca.';
-  else if (record.components.filter((c) => /^(Dikirim|Disetujui(?: PPK)?|Dibayar|Selesai)$/i.test(c.status))
-    .reduce((total, c) => total + Math.round(c.nilaiRiil * 100), 0) !== Math.round(record.totalPengeluaranRiil * 100)) {
+  else if (destination === 'realization' && (record.uangMuka === null || finance?.source === null)) {
+    issue = 'Ringkasan SPD atau nominal resmi tidak terbaca.';
+  } else if (destination === 'realization' && !record.components.length) issue = 'Komponen biaya tidak terbaca.';
+  else if (destination === 'realization' && finance?.sent !== finance?.source) {
     issue = 'Total komponen terkirim tidak cocok dengan total riil resmi.';
   }
-  return { record, issue };
+  return { record, issue, destination };
 }
 
 export function readCollector(contents: string): DraftRow[] {
@@ -88,14 +112,16 @@ export const issues: Record<string, string> = {
   CONFLICT: 'SPD bertentangan dengan data yang sudah ada atau baris lain. Minta admin meninjau; data lama tidak diubah.',
   RATE_LIMIT: 'Terlalu banyak percobaan. Coba lagi dalam satu menit.',
   BUSY: 'Backend sedang sibuk. Coba lagi.',
+  UPGRADE_REQUIRED: 'Backend belum mendukung pencatatan draf. Gunakan deployment V5 terbaru.',
+  REVIEW_NOT_CONFIGURED: 'Tab peninjauan belum disiapkan. Hubungi admin.',
   UNAVAILABLE: 'Konfirmasi backend belum diterima. Coba lagi atau hubungi admin.',
 };
 
 const reasonCodes = new Set(Object.keys(issues));
 const resultCodes = {
-  accepted: ['STORED'],
-  skipped: ['DUPLICATE'],
-  rejected: ['BAD_SCHEMA', 'BAD_IDENTITY', 'BAD_ROUTE', 'BAD_FINANCE', 'BAD_COMPONENT', 'TOTAL_MISMATCH', 'BAD_PRESENCE', 'CONFLICT'],
+  accepted: ['STORED', 'STORED_REVIEW'],
+  skipped: ['DUPLICATE', 'ALREADY_RECORDED'],
+  rejected: ['BAD_SCHEMA', 'BAD_IDENTITY', 'BAD_ROUTE', 'BAD_FINANCE', 'BAD_COMPONENT', 'TOTAL_MISMATCH', 'BAD_PRESENCE', 'CONFLICT', 'REVIEW_NOT_CONFIGURED'],
 } as const;
 type Status = keyof typeof resultCodes;
 type RowResult = { row: number; status: Status; code: string };
@@ -112,7 +138,8 @@ export async function post(action: Action, url: string, token: string, records: 
     if (!response.ok) throw new Error();
     value = await response.json();
   } catch { throw new Error('UNAVAILABLE'); }
-  if (value?.protocol !== 1 || typeof value.requestId !== 'string' ||
+  if (value?.protocol === 1) throw new Error('UPGRADE_REQUIRED');
+  if (value?.protocol !== INTAKE_PROTOCOL || typeof value.requestId !== 'string' ||
       !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(value.requestId)) throw new Error('UNAVAILABLE');
   if (value.ok !== true) throw new Error(reasonCodes.has(value.code) ? value.code : 'UNAVAILABLE');
   if (action === 'verifyConnection') {

@@ -52,3 +52,30 @@ Alamat Sintetis B
 28-07-2026\t-\t-
 29-07-2026\t18:10\tWilayah B
 Alamat Sintetis C`;
+
+export const syntheticDraft = `Detail Pertanggungjawaban
+Nama Kegiatan
+Simulasi Pencatatan Draft
+ID Kegiatan
+000000000000000000000018
+Nomor ST
+ST-18/UNIT.UJI/2026
+Rute 1
+Kota Contoh, Wilayah A
+27 Juli 2026 (1 Hari)
+Uang Harian Dalam Kota
+Draft
+Total Nilai Riil
+Rp160.000,00
+Ringkasan
+Pelaksana SPD
+Pegawai Sintetis
+NIP 000000000000000018
+Nomor SPD
+SPD-18/000000-2026
+Uang Muka
+Rp0,00
+Total Pengeluaran Riil
+Rp160.000,00
+Log Data Presensi
+Tidak ada data presensi`;

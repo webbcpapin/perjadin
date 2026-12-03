@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { mkdir } from 'node:fs/promises';
 import { chromium } from 'playwright';
-import { synthetic } from '../tests/fixtures/synthetic.mjs';
+import { synthetic, syntheticDraft } from '../tests/fixtures/synthetic.mjs';
 
 const base = process.env.TEST_APP_URL || 'http://127.0.0.1:4177/perjadin/';
 const script = 'https://accounts.google.com/gsi/client';
@@ -29,7 +29,7 @@ await context.route('**/*', async (route) => {
     } } };` });
   if (url === backend && request.method() === 'POST') {
     const body = request.postDataJSON();
-    const result = { ok: true, protocol: 1, requestId: receipt };
+    const result = { ok: true, protocol: 2, requestId: receipt };
     if (body.action === 'verifyConnection' && mode === 'forbidden') Object.assign(result, { ok: false, code: 'FORBIDDEN' });
     else if (body.action !== 'verifyConnection') {
       assert.ok(!request.postData().includes('rawText'));
@@ -40,9 +40,14 @@ await context.route('**/*', async (route) => {
         accepted: 1, skipped: 0, rejected: 1,
         results: [{ row: 1, status: 'accepted', code: 'STORED' }, { row: 2, status: 'rejected', code: 'CONFLICT' }],
       });
-      else Object.assign(result, {
-        accepted: 1, skipped: 0, rejected: 0, results: [{ row: 1, status: 'accepted', code: 'STORED' }],
-      });
+      else {
+        if (mode === 'draft') {
+          assert.equal(body.records[0].components[0].status, 'Draft');
+          assert.equal(body.records[0].totalPengeluaranRiil, 160000);
+        }
+        Object.assign(result, { accepted: 1, skipped: 0, rejected: 0,
+          results: [{ row: 1, status: 'accepted', code: mode === 'draft' ? 'STORED_REVIEW' : 'STORED' }] });
+      }
     }
     return route.fulfill({ json: result, headers: { 'Access-Control-Allow-Origin': '*' } });
   }
@@ -110,6 +115,17 @@ try {
   if (snapshot) await page.screenshot({ path: snapshot + '/konfirmasi-sintetis.png' });
   await verifyNoStorage();
 
+  mode = 'draft';
+  await raw.fill(syntheticDraft);
+  await page.getByRole('button', { name: 'Parsing' }).click();
+  await page.getByText('1 SPD belum final. Dicatat untuk tinjauan, tidak masuk realisasi.').waitFor();
+  const reviewButton = page.getByRole('button', { name: 'Simpan untuk Tinjauan' });
+  assert.equal(await reviewButton.isEnabled(), true);
+  if (snapshot) await page.screenshot({ path: snapshot + '/draft-sintetis.png' });
+  await reviewButton.click();
+  await page.getByText('1 SPD tersimpan untuk tinjauan, bukan realisasi.').waitFor();
+  assert.equal(await raw.inputValue(), '');
+
   mode = 'partial';
   await page.getByRole('button', { name: 'JSON Collector' }).click();
   const file = page.getByLabel('File JSON Collector');
@@ -120,7 +136,7 @@ try {
   });
   await page.getByText('2 SPD, 2 lolos pemeriksaan awal, 0 perlu tinjau').waitFor();
   await page.getByRole('button', { name: 'Kirim Batch ke Backend' }).click();
-  await page.getByText('1 diterima, 0 duplikat dilewati, 1 ditolak').waitFor();
+  await page.getByText('1 diterima, 0 dilewati, 1 ditolak').waitFor();
   assert.equal(await file.inputValue(), '');
   await page.getByText('1 SPD, 1 lolos pemeriksaan awal, 0 perlu tinjau').waitFor();
   await verifyNoStorage();

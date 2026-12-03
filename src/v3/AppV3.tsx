@@ -113,6 +113,9 @@ export default function AppV3() {
     }
   }
   const invalid = draft.filter((row) => row.issue).length;
+  const forReview = draft.filter((row) => !row.issue && row.destination === 'review').length;
+  const reviewSaved = receipt?.results.filter((row) => row.code === 'STORED_REVIEW').length ?? 0;
+  const alreadyRecorded = receipt?.results.filter((row) => row.code === 'ALREADY_RECORDED').length ?? 0;
   const single = mode === 'paste' ? draft[0]?.record : null;
   return <div className="min-h-screen bg-slate-50 text-slate-950">
     <header className="border-b border-slate-200 bg-white">
@@ -150,7 +153,10 @@ export default function AppV3() {
           {single && <dl className="mt-2 grid grid-cols-[auto_minmax(0,1fr)] gap-x-4 gap-y-2 break-words text-sm">
             <dt className="text-slate-600">SPD</dt><dd>{single.nomorSPD || '-'}</dd>
             <dt className="text-slate-600">Pelaksana</dt><dd>{single.peserta || '-'}</dd>
-            <dt className="text-slate-600">Total riil</dt><dd>{rupiah.format(single.totalPengeluaranRiil)}</dd>
+            <dt className="text-slate-600">{forReview ? 'Total sumber' : 'Total riil'}</dt>
+            <dd>{single.totalPengeluaranRiil === null ? 'Belum terbaca' : rupiah.format(single.totalPengeluaranRiil)}</dd>
+            {forReview > 0 && <><dt className="text-slate-600">Status</dt>
+              <dd className="font-medium text-amber-800">{single.statusSPD || 'Komponen belum dikirim'}</dd></>}
             <dt className="text-slate-600">Presensi</dt><dd>{single.presensiStatus === 'ada' ? `${single.geotags.length} titik, perlu verifikasi` :
               single.presensiStatus === 'kosong' ? 'Tidak ada presensi' : 'Belum terbaca'}</dd>
           </dl>}
@@ -161,7 +167,7 @@ export default function AppV3() {
                 <span className="font-medium">Rute {route.nomorRute}: {route.tujuan}</span>
                 <p className="text-slate-600">{route.tanggalMulai} s.d. {route.tanggalSelesai}</p>
                 <ul>{single.components.filter((c) => c.nomorRute === route.nomorRute).map((component, j) =>
-                  <li key={j}>{component.nama}: {rupiah.format(component.nilaiRiil)} ({component.status})</li>)}</ul>
+                  <li key={j}>{component.nama}: {component.nilaiRiil === null ? 'Belum terbaca' : rupiah.format(component.nilaiRiil)} ({component.status})</li>)}</ul>
               </li>)}</ul>
               {!!single.geotags.length && <ul className="space-y-2">{single.geotags.map((geo, i) =>
                 <li key={i}><p className="font-medium">{geo.hariTanggal} / {geo.waktuTagging}</p>
@@ -169,20 +175,25 @@ export default function AppV3() {
             </div>
           </details>}
           {mode === 'json' && <p className="mt-2 text-sm">{draft.length} SPD, {draft.length - invalid} lolos pemeriksaan awal, {invalid} perlu tinjau</p>}
+          {forReview > 0 && <p className="mt-2 rounded-md border border-amber-200 bg-amber-50 px-3 py-2 text-sm text-amber-900">
+            {forReview} SPD belum final. Dicatat untuk tinjauan, tidak masuk realisasi.
+          </p>}
           {invalid > 0 && <ul className="mt-2 space-y-1 text-sm text-rose-800">{draft.flatMap((row, i) =>
             row.issue ? [<li key={i}>Baris {i + 1}: {row.issue}</li>] : [])}</ul>}
         </section>}
         <div className="mt-5 flex flex-wrap gap-2">
           <button type="button" className={primary} onClick={() => { void request(true); }}
             disabled={!verified || busy || !draft.length || !!invalid}><Send size={16} />
-            {busy ? 'Memproses...' : mode === 'paste' ? 'Kirim ke Backend' : 'Kirim Batch ke Backend'}</button>
+            {busy ? 'Memproses...' : mode === 'json' ? 'Kirim Batch ke Backend' : forReview ? 'Simpan untuk Tinjauan' : 'Kirim ke Backend'}</button>
           {(raw || draft.length > 0) && <button type="button" className={button} disabled={busy}
             onClick={() => { resetInput(); setReceipt(undefined); setError(''); }}><Trash2 size={16} /> Bersihkan input</button>}
         </div>
         {error && <p role="alert" className="mt-4 rounded-md border border-rose-200 bg-rose-50 px-3 py-2 text-sm text-rose-900">{error}</p>}
         {receipt && <section role="status" className="mt-4 rounded-md border border-teal-200 bg-teal-50 px-3 py-3 text-sm">
           <h3 className="flex items-center gap-2 font-semibold"><Check size={16} /> Konfirmasi backend</h3>
-          <p className="mt-1">{receipt.accepted} diterima, {receipt.skipped} duplikat dilewati, {receipt.rejected} ditolak</p>
+          <p className="mt-1">{receipt.accepted} diterima, {receipt.skipped} dilewati, {receipt.rejected} ditolak</p>
+          {reviewSaved > 0 && <p className="mt-1 font-medium">{reviewSaved} SPD tersimpan untuk tinjauan, bukan realisasi.</p>}
+          {alreadyRecorded > 0 && <p className="mt-1">{alreadyRecorded} draf dilewati karena SPD sudah tercatat di Master.</p>}
           <p className="mt-1 break-all text-xs text-slate-600">ID permintaan: {receipt.requestId}</p>
           <ul className="mt-1 space-y-1">{receipt.results.filter((item) => item.status === 'rejected').map((item) =>
             <li key={item.row}>Baris {item.row}: {issues[item.code]}</li>)}</ul>

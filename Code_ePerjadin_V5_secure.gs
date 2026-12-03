@@ -1,4 +1,4 @@
-// V5 intake protocol 1. No public read, edit, delete, setup or attachment operations.
+// V5 intake protocol 2. No public read, edit, delete, setup or attachment operations.
 const INTAKE_SHEETS = {
   EPERJADIN_V4: ['Kunci SPD', 'ID Kegiatan', 'Nama Kegiatan', 'Nomor ST', 'Pelaksana SPD', 'NIP', 'Nomor SPD',
     'Jumlah Rute', 'Tujuan Utama', 'Tanggal Mulai', 'Tanggal Selesai', 'Durasi Hari', 'Menginap', 'Uang Muka',
@@ -11,10 +11,17 @@ const INTAKE_SHEETS = {
   EPERJADIN_PRESENSI: ['Kunci Presensi', 'Kunci SPD', 'Nomor SPD', 'Pelaksana SPD', 'Urutan', 'Tanggal', 'Waktu',
     'Wilayah', 'Lokasi Geo Tagging', 'Klasifikasi', 'Tanggal Input'],
   EPERJADIN_AUDIT: ['Waktu UTC', 'Sub Google', 'Operasi', 'Request ID', 'Baris', 'Hasil', 'Alasan'],
+  EPERJADIN_TINJAU: ['Kunci SPD', 'ID Kegiatan', 'Nomor SPD', 'Nomor ST', 'Nama Kegiatan', 'Pelaksana SPD',
+    'Status Sumber', 'Status Tinjauan', 'Tanggal Mulai', 'Tanggal Selesai', 'Total Sumber Belum Final',
+    'Nilai Komponen Draft', 'Nilai Komponen Terkirim', 'Komponen Biaya (JSON)', 'Status Presensi', 'Jumlah Presensi',
+    'Tanggal Input', 'Request ID', 'Raw Hash'],
 };
 const COST_TYPE = /^(?:Uang Harian(?: Dalam Kota)?|(?:Biaya )?Tiket (?:Pesawat|Kereta(?: Api)?|Kapal)(?: Pulang Pergi)?|Uang Penginapan|Uang Taksi (?:Asal|Tujuan)|Biaya (?:Penginapan|Transportasi) Lain(?:nya)?|Biaya (?:Transportasi|Tak[ks]i|Penginapan|Sewa Kendaraan|Representasi|Tol|Parkir|BBM)|Uang Representasi|Transportasi(?: Dalam Kota)?)$/i;
-const COST_STATUS = /^(?:Draft|Dikirim|Disetujui(?: PPK)?|Ditolak(?: PPK)?|Dibatalkan|Dibayar|Selesai|Menunggu(?: Persetujuan)?(?: PPK)?|Diajukan(?: ke PPK)?)$/i;
+const COST_STATUS = /^(?:Draft|Belum Dikirim|Dikirim|Disetujui(?: PPK)?|Ditolak(?: PPK)?|Dibatalkan|Dibayar|Selesai|Menunggu(?: Persetujuan)?(?: PPK)?|Diajukan(?: ke PPK)?)$/i;
 const COUNTED_STATUS = /^(?:Dikirim|Disetujui(?: PPK)?|Dibayar|Selesai)$/i;
+const PENDING_STATUS = /^(?:Draft|Belum Dikirim)$/i;
+const VOIDED_STATUS = /^(?:Ditolak(?: PPK)?|Dibatalkan)$/i;
+const INTAKE_PROTOCOL = 2;
 const MAX_BYTES = 750000;
 const MAX_BATCH = 20;
 
@@ -22,7 +29,7 @@ function doGet() { return reply_({ ok: true }); }
 
 function doPost(e) {
   const requestId = Utilities.getUuid();
-  const fail = (code) => reply_({ ok: false, protocol: 1, requestId, code });
+  const fail = (code) => reply_({ ok: false, protocol: INTAKE_PROTOCOL, requestId, code });
   try {
     const post = e && e.postData;
     if (!post || typeof post.contents !== 'string' ||
@@ -47,7 +54,7 @@ function doPost(e) {
       if (!rateAllowed_(identity.sub)) return fail('RATE_LIMIT');
       if (action === 'verifyConnection') {
         if (!keys_(body, ['action', 'authIdToken'])) return fail('BAD_REQUEST');
-        return reply_({ ok: true, protocol: 1, requestId });
+        return reply_({ ok: true, protocol: INTAKE_PROTOCOL, requestId });
       }
       const max = action === 'submitParsedPerjadin' ? 1 : MAX_BATCH;
       if (!keys_(body, ['action', 'authIdToken', 'records']) || !list_(body.records, 1, max)) {
@@ -163,9 +170,21 @@ function date_(text) {
 function days_(start, end) { return (Date.parse(end) - Date.parse(start)) / 86400000 + 1; }
 function key_(id, spd) { return id.toLowerCase() + '|' + spd.toLowerCase(); }
 
+function classifyFinance_(r) {
+  const sent = r.components.filter((c) => COUNTED_STATUS.test(c.status)).reduce((sum, c) => sum + cents_(c.nilaiRiil), 0);
+  const drafts = r.components.filter((c) => PENDING_STATUS.test(c.status));
+  const draftTotal = drafts.some((c) => c.nilaiRiil === null) ? null : drafts.reduce((sum, c) => sum + cents_(c.nilaiRiil), 0);
+  const source = cents_(r.totalPengeluaranRiil);
+  const review = PENDING_STATUS.test(r.statusSPD) || (!r.statusSPD && drafts.length > 0 &&
+    (r.components.every((c) => PENDING_STATUS.test(c.status) || VOIDED_STATUS.test(c.status)) ||
+      (draftTotal > 0 && source === sent + draftTotal)));
+  return { review, source, sent, draftTotal };
+}
+
 function validate_(r) {
-  if (!keys_(r, ['idKegiatan', 'nomorSPD', 'nomorST', 'namaKegiatan', 'peserta', 'nip', 'kodeAkun', 'uangMuka',
+  if (!keys_(r, ['idKegiatan', 'nomorSPD', 'nomorST', 'namaKegiatan', 'peserta', 'nip', 'kodeAkun', 'uangMuka', 'statusSPD',
     'totalPengeluaranRiil', 'jumlahRute', 'routes', 'components', 'presensiStatus', 'geotags'])) return 'BAD_SCHEMA';
+  if (!['', 'Draft', 'Belum Dikirim', 'Terkirim'].includes(r.statusSPD)) return 'BAD_SCHEMA';
   if (!matches_(r.idKegiatan, /^[a-f0-9]{24}$/i) || !matches_(r.nomorSPD, /^SPD-\d{1,10}\/\d{6}-20\d{2}$/i) ||
       !matches_(r.nomorST, /^ST-\d{1,10}\/[A-Z0-9.]{1,30}\/20\d{2}$/i) ||
       !plain_(r.namaKegiatan, 1, 500) || !plain_(r.peserta, 1, 160) || !matches_(r.nip, /^\d{18}$/) ||
@@ -175,19 +194,23 @@ function validate_(r) {
     route.nomorRute === i + 1 && plain_(route.tujuan, 1, 500) && date_(route.tanggalMulai) && date_(route.tanggalSelesai) &&
     route.durasiHari === days_(route.tanggalMulai, route.tanggalSelesai) && route.durasiHari >= 1 && route.durasiHari <= 366 &&
     (!i || route.tanggalMulai >= r.routes[i - 1].tanggalMulai) && ['Ya', 'Tidak', 'Tidak Terbaca'].includes(route.menginap))) return 'BAD_ROUTE';
-  if (cents_(r.uangMuka) === null || cents_(r.totalPengeluaranRiil) === null || !list_(r.components, 1, 100)) return 'BAD_FINANCE';
+  if ((r.uangMuka !== null && cents_(r.uangMuka) === null) ||
+      (r.totalPengeluaranRiil !== null && cents_(r.totalPengeluaranRiil) === null) || !list_(r.components, 0, 100)) return 'BAD_FINANCE';
   const costs = new Set();
-  let sum = 0;
   for (const c of r.components) {
     if (!keys_(c, ['nomorRute', 'nama', 'status', 'nilaiRiil']) || !Number.isInteger(c.nomorRute) ||
         c.nomorRute < 1 || c.nomorRute > r.routes.length || !matches_(c.nama, COST_TYPE) ||
-        !matches_(c.status, COST_STATUS) || cents_(c.nilaiRiil) === null) return 'BAD_COMPONENT';
+        !matches_(c.status, COST_STATUS) ||
+        (cents_(c.nilaiRiil) === null && !(c.nilaiRiil === null && PENDING_STATUS.test(c.status)))) return 'BAD_COMPONENT';
     const key = c.nomorRute + '|' + c.nama.toLowerCase();
     if (costs.has(key)) return 'BAD_COMPONENT';
     costs.add(key);
-    if (COUNTED_STATUS.test(c.status)) sum += cents_(c.nilaiRiil);
   }
-  if (sum !== cents_(r.totalPengeluaranRiil)) return 'TOTAL_MISMATCH';
+  const finance = classifyFinance_(r);
+  if (!finance.review) {
+    if (r.uangMuka === null || finance.source === null || !r.components.length) return 'BAD_FINANCE';
+    if (finance.sent !== finance.source) return 'TOTAL_MISMATCH';
+  }
   if (!['ada', 'kosong', 'belum_terbaca'].includes(r.presensiStatus) ||
       !list_(r.geotags, r.presensiStatus === 'ada' ? 1 : 0, r.presensiStatus === 'ada' ? 120 : 0)) return 'BAD_PRESENCE';
   const tags = new Set();
@@ -219,7 +242,7 @@ function table_(ss, name) {
   return { sheet, headers };
 }
 
-function existing_(table, keys) {
+function existing_(table, keys, keepRevisions = false) {
   const { sheet, headers } = table;
   const count = sheet.getLastRow() - 1;
   const out = new Map();
@@ -230,7 +253,11 @@ function existing_(table, keys) {
     const derived = key_(String(ids[i][0]).trim(), String(spds[i][0]).trim());
     const saved = String(savedKeys[i][0]).trim().toLowerCase();
     for (const candidate of new Set([derived, saved])) {
-      if (keys.has(candidate)) out.set(candidate, out.has(candidate) ? '' : hashes[i][0]);
+      if (!keys.has(candidate)) continue;
+      if (keepRevisions) {
+        if (!out.has(candidate)) out.set(candidate, new Set());
+        out.get(candidate).add(hashes[i][0]);
+      } else out.set(candidate, out.has(candidate) ? '' : hashes[i][0]);
     }
   }
   return out;
@@ -266,7 +293,11 @@ function submit_(spreadsheetId, sub, action, requestId, records) {
     const code = validate_(r);
     if (code) return { row: i + 1, code };
     const record = { ...r, idKegiatan: r.idKegiatan.toLowerCase(), nomorSPD: r.nomorSPD.toUpperCase(), nomorST: r.nomorST.toUpperCase() };
-    return { row: i + 1, record, key: key_(record.idKegiatan, record.nomorSPD), hash: 'v5:' + hash_(JSON.stringify(canonical_(record))) };
+    const finance = classifyFinance_(record);
+    // Keep finalized hashes compatible with V5 submissions from the first protocol.
+    const { statusSPD, ...priorFields } = record;
+    const hash = (finance.review ? 'review:' : 'v5:') + hash_(JSON.stringify(canonical_(finance.review ? record : priorFields)));
+    return { row: i + 1, record, finance, key: key_(record.idKegiatan, record.nomorSPD), hash };
   });
   const byKey = new Map();
   for (const item of parsed.filter((x) => x.record)) {
@@ -274,13 +305,32 @@ function submit_(spreadsheetId, sub, action, requestId, records) {
     byKey.get(item.key).add(item.hash);
   }
   const ss = SpreadsheetApp.openById(spreadsheetId);
-  const tables = Object.fromEntries(Object.keys(INTAKE_SHEETS).map((name) => [name, [table_(ss, name), []]]));
+  const tables = Object.fromEntries(Object.keys(INTAKE_SHEETS).filter((name) => name !== 'EPERJADIN_TINJAU')
+    .map((name) => [name, [table_(ss, name), []]]));
   // Normalize the lookup key only; stored SPD retains uppercase formatting.
   const found = existing_(tables.EPERJADIN_V4[0], new Set(byKey.keys()));
+  const reviewKeys = new Set(parsed.filter((item) => item.finance?.review && !found.has(item.key)).map((item) => item.key));
+  let reviews = new Map();
+  if (reviewKeys.size) {
+    try {
+      const reviewTable = table_(ss, 'EPERJADIN_TINJAU');
+      reviews = existing_(reviewTable, reviewKeys, true);
+      tables.EPERJADIN_TINJAU = [reviewTable, []];
+    } catch (_) { /* Fail only review rows if their tab has not been prepared. */ }
+  }
   const now = new Date().toISOString();
-  const results = parsed.map(({ row, code, record, key, hash }) => {
+  const results = parsed.map(({ row, code, record, finance, key, hash }) => {
     if (code) return { row, status: 'rejected', code };
     if (byKey.get(key).size > 1) return { row, status: 'rejected', code: 'CONFLICT' };
+    if (finance.review) {
+      if (found.has(key)) return { row, status: 'skipped', code: 'ALREADY_RECORDED' };
+      if (!tables.EPERJADIN_TINJAU) return { row, status: 'rejected', code: 'REVIEW_NOT_CONFIGURED' };
+      if (!reviews.has(key)) reviews.set(key, new Set());
+      if (reviews.get(key).has(hash)) return { row, status: 'skipped', code: 'DUPLICATE' };
+      appendReview_(tables.EPERJADIN_TINJAU[1], record, key, hash, finance, requestId, now);
+      reviews.get(key).add(hash);
+      return { row, status: 'accepted', code: 'STORED_REVIEW' };
+    }
     if (found.has(key)) return found.get(key) === hash ? { row, status: 'skipped', code: 'DUPLICATE' }
       : { row, status: 'rejected', code: 'CONFLICT' };
     appendRecord_(tables, record, key, hash, action, now);
@@ -290,7 +340,20 @@ function submit_(spreadsheetId, sub, action, requestId, records) {
   tables.EPERJADIN_AUDIT[1].push(...results.map((r) => auditObject_(sub, action, requestId, r, now)));
   commit_(spreadsheetId, Object.values(tables));
   const count = (status) => results.filter((r) => r.status === status).length;
-  return { ok: true, protocol: 1, requestId, accepted: count('accepted'), skipped: count('skipped'), rejected: count('rejected'), results };
+  return { ok: true, protocol: INTAKE_PROTOCOL, requestId, accepted: count('accepted'), skipped: count('skipped'), rejected: count('rejected'), results };
+}
+
+function appendReview_(rows, r, key, hash, finance, requestId, now) {
+  const end = r.routes.reduce((last, route) => route.tanggalSelesai > last ? route.tanggalSelesai : last, '');
+  rows.push({
+    'Kunci SPD': key, 'ID Kegiatan': r.idKegiatan, 'Nomor SPD': r.nomorSPD, 'Nomor ST': r.nomorST,
+    'Nama Kegiatan': r.namaKegiatan, 'Pelaksana SPD': r.peserta, 'Status Sumber': r.statusSPD || 'Komponen Belum Dikirim',
+    'Status Tinjauan': 'Belum Final', 'Tanggal Mulai': r.routes[0].tanggalMulai, 'Tanggal Selesai': end,
+    'Total Sumber Belum Final': r.totalPengeluaranRiil, 'Nilai Komponen Draft': finance.draftTotal === null ? null : finance.draftTotal / 100,
+    'Nilai Komponen Terkirim': finance.sent / 100, 'Komponen Biaya (JSON)': JSON.stringify(r.components),
+    'Status Presensi': r.presensiStatus, 'Jumlah Presensi': r.geotags.length, 'Tanggal Input': now,
+    'Request ID': requestId, 'Raw Hash': hash,
+  });
 }
 
 function appendRecord_(tables, r, key, hash, action, now) {

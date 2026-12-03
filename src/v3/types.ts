@@ -20,7 +20,7 @@ export interface CostComponentV4 {
   nomorRute: number;
   nama: string;
   status: string;
-  nilaiRiil: number;
+  nilaiRiil: number | null;
   nilaiSBM?: number;
   buktiDukung?: string[];
   keterangan?: string;
@@ -48,6 +48,7 @@ export interface ParsedPerjadinV3 {
   durasiHari: number;
   menginap: string;
   statusUangHarian: string;
+  statusSPD: 'Draft' | 'Belum Dikirim' | 'Terkirim' | '';
   uangMuka: number;
   totalPengeluaranRiil: number;
   totalResmiTerbaca: boolean;
