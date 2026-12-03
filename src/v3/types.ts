@@ -48,8 +48,10 @@ export interface ParsedPerjadinV3 {
   durasiHari: number;
   menginap: string;
   statusUangHarian: string;
+  statusSPDSumber: 'Draft' | 'Belum Dikirim' | 'Belum Lengkap' | 'Terkirim' | '';
   uangMuka: number;
   totalPengeluaranRiil: number;
+  totalPengeluaranTerbaca: boolean;
   nilaiSBMAwal: number;
   totalNilaiSBM: number;
   totalNilaiRiil: number;

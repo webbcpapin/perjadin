@@ -4,7 +4,8 @@ import type { CostComponentV4, GeotagEntryV3, ParsedPerjadinV3, RouteV3 } from '
 const ACCOUNT_RE = /636722\.015\.52411[13]\.01505(?:CC|WA)\.\d{4}[A-Z]{3}\.A000000001\.00000\.2\.3051\.2\.000000\.000000/i;
 const DATE_NUMERIC_RE = /^\d{2}-\d{2}-\d{4}$/;
 const TIME_RE = /^\d{1,2}[:.]\d{2}$/;
-const COMPONENT_STATUS_RE = /^(Dikirim|Draft|Disetujui(?:\s+PPK)?|Ditolak(?:\s+PPK)?|Dibatalkan|Dibayar|Selesai|Menunggu(?:\s+Persetujuan)?(?:\s+PPK)?|Diajukan(?:\s+ke\s+PPK)?)$/i;
+const COMPONENT_STATUS_RE = /^(Dikirim|Draf(?:t)?|Belum (?:di)?kirim|Disetujui(?:\s+PPK)?|Ditolak(?:\s+PPK)?|Dibatalkan|Dibayar|Selesai|Menunggu(?:\s+Persetujuan)?(?:\s+PPK)?|Diajukan(?:\s+ke\s+PPK)?)$/i;
+const SPD_STATUS_LABEL = /^Status (?:SPD|Pertanggungjawaban|Pengajuan SPD)(?=\s*:|\s|$)/i;
 
 const FIELD_LABELS = [
   'Nama Kegiatan', 'Id Kegiatan', 'Nomor ST', 'Lampiran ST', 'Nomor Kegiatan',
@@ -40,6 +41,7 @@ function textLines(text: string) {
 function isFieldLabel(line: string) {
   const normalized = cleanMarkdown(line).replace(/:$/, '').trim();
   return FIELD_LABELS.some((label) => normalized.toLowerCase() === label.toLowerCase())
+    || SPD_STATUS_LABEL.test(normalized)
     || /^Rute\s+\d+$/i.test(normalized)
     || /^Pada Perjalanan Dinas ini terdapat\s+\d+\s+Rute$/i.test(normalized)
     || /^Komponen Biaya\b/i.test(normalized)
@@ -73,22 +75,22 @@ function valueByInlinePrefix(lines: string[], prefix: RegExp) {
 }
 
 function parseRupiah(value: string) {
-  const match = value.match(/Rp\s*([\d.,]+)/i);
-  if (!match) return 0;
-  const compact = match[1].replace(/\./g, '').replace(',', '.');
-  return Number(compact) || 0;
+  const match = value.match(/\bRp\s*((?:\d{1,3}(?:\.\d{3})+|\d+)(?:,\d{1,2})?)(?![\d.,])/i);
+  if (!match) return undefined;
+  const amount = Number(match[1].replace(/\./g, '').replace(',', '.'));
+  return Number.isFinite(amount) ? amount : undefined;
 }
 
-function currencyAfterLabel(lines: string[], label: RegExp, maxLookahead = 5) {
+function currencyAfterLabel(lines: string[], label: RegExp, maxLookahead = 5): number | undefined {
   for (let i = 0; i < lines.length; i++) {
     if (!label.test(lines[i])) continue;
     for (let j = i; j < lines.length && j <= i + maxLookahead; j++) {
+      if (j > i && isFieldLabel(lines[j])) break;
       const value = parseRupiah(lines[j]);
-      if (value || /Rp\s*0(?:[.,]0+)?/i.test(lines[j])) return value;
-      if (j > i && isFieldLabel(lines[j]) && !label.test(lines[j])) break;
+      if (value !== undefined) return value;
     }
   }
-  return 0;
+  return undefined;
 }
 
 function numberAfterLabel(lines: string[], label: RegExp) {
@@ -183,7 +185,8 @@ function normalizeComponentStatus(value: string) {
   if (/^Disetujui(?:\s+PPK)?$/i.test(status)) return 'Disetujui';
   if (/^Ditolak(?:\s+PPK)?$/i.test(status)) return 'Ditolak';
   if (/^Dikirim$/i.test(status)) return 'Dikirim';
-  if (/^Draft$/i.test(status)) return 'Draft';
+  if (/^Draf(?:t)?$/i.test(status)) return 'Draft';
+  if (/^Belum (?:di)?kirim$/i.test(status)) return 'Belum Dikirim';
   if (/^Dibatalkan$/i.test(status)) return 'Dibatalkan';
   if (/^Dibayar$/i.test(status)) return 'Dibayar';
   if (/^Selesai$/i.test(status)) return 'Selesai';
@@ -194,11 +197,13 @@ function parseComponents(lines: string[]): CostComponentV4[] {
   const components: CostComponentV4[] = [];
   for (let i = 0; i < lines.length; i++) {
     if (!COMPONENT_STATUS_RE.test(lines[i])) continue;
+    if (SPD_STATUS_LABEL.test(lines[i - 1] || '')) continue;
 
     const status = normalizeComponentStatus(lines[i]);
     let name = '';
     for (let j = i - 1; j >= 0 && j >= i - 3; j--) {
       const candidate = cleanMarkdown(lines[j]);
+      if (SPD_STATUS_LABEL.test(candidate)) break;
       if (!candidate || COMPONENT_STATUS_RE.test(candidate) || /^Rp\s*/i.test(candidate)) continue;
       if (/^(No SPD|Nomor SPD|No Perjalanan|Menginap\?|Total Nilai Riil|Nilai SBM Awal|Total Nilai SBM|Ringkasan)$/i.test(candidate)) break;
       if (/^(Ya|Tidak|YaTidak)$/i.test(candidate)) continue;
@@ -207,7 +212,7 @@ function parseComponents(lines: string[]): CostComponentV4[] {
     }
     if (!name) continue;
 
-    let nilaiRiil = 0;
+    let nilaiRiil: number | undefined;
     for (let j = i + 1; j < lines.length && j <= i + 6; j++) {
       if (/^Total Nilai Riil$/i.test(lines[j])) {
         for (let k = j + 1; k < lines.length && k <= j + 3; k++) {
@@ -215,12 +220,14 @@ function parseComponents(lines: string[]): CostComponentV4[] {
             nilaiRiil = parseRupiah(lines[k]);
             break;
           }
+          if (isFieldLabel(lines[k]) || COMPONENT_STATUS_RE.test(lines[k])) break;
         }
         break;
       }
-      if (COMPONENT_STATUS_RE.test(lines[j])) break;
+      if (COMPONENT_STATUS_RE.test(lines[j]) || isFieldLabel(lines[j])) break;
     }
 
+    if (nilaiRiil === undefined) continue;
     const key = `${name}|${status}|${nilaiRiil}`.toLowerCase();
     if (components.some((item) => `${item.nama}|${item.status}|${item.nilaiRiil}`.toLowerCase() === key)) continue;
     components.push({ nomorRute: 1, nama: name, status, nilaiRiil });
@@ -358,6 +365,15 @@ function normalizeDipa(value: string) {
   return value.replace(/[()]/g, '').trim();
 }
 
+function parseSPDStatus(lines: string[]): ParsedPerjadinV3['statusSPDSumber'] {
+  const status = valueAfterLabel(lines, SPD_STATUS_LABEL);
+  if (/^Draf(?:t)?$/i.test(status)) return 'Draft';
+  if (/^Belum (?:di)?kirim$/i.test(status)) return 'Belum Dikirim';
+  if (/^Belum Lengkap$/i.test(status)) return 'Belum Lengkap';
+  if (/^(Dikirim|Terkirim|Sudah (?:di)?kirim|Disetujui(?: PPK)?|Dibayar|Proses Pencairan|Selesai(?: Pencairan)?)$/i.test(status)) return 'Terkirim';
+  return '';
+}
+
 export function parseEPerjadinV3(text: string): ParsedPerjadinV3 | null {
   if (!text.trim()) return null;
   const lower = text.toLowerCase();
@@ -420,11 +436,13 @@ export function parseEPerjadinV3(text: string): ParsedPerjadinV3 | null {
     durasiHari: durationFromLabel || primaryRoute?.durasiHari || 1,
     menginap,
     statusUangHarian: uangHarian?.status || '',
-    uangMuka,
-    totalPengeluaranRiil: totalPengeluaranRiil || totalDikirim,
-    nilaiSBMAwal,
-    totalNilaiSBM,
-    totalNilaiRiil: totalPengeluaranRiil || totalDikirim,
+    statusSPDSumber: parseSPDStatus(lines),
+    uangMuka: uangMuka ?? 0,
+    totalPengeluaranRiil: totalPengeluaranRiil ?? totalDikirim,
+    totalPengeluaranTerbaca: totalPengeluaranRiil !== undefined,
+    nilaiSBMAwal: nilaiSBMAwal ?? 0,
+    totalNilaiSBM: totalNilaiSBM ?? 0,
+    totalNilaiRiil: totalPengeluaranRiil ?? totalDikirim,
     efisiensi,
     kodeAkun: extractAccountCode(text),
     routes: routes.map((route) => ({ ...route, menginap })),

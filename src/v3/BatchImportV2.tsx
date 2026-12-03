@@ -2,6 +2,7 @@ import { useMemo, useState } from 'react';
 import { budgetAccounts, findBudgetAccount } from '../data/perjadinAccounts';
 import { inferDestinationFromGeotags, selectRequiredGeotagPoints } from '../utils/geotagRules';
 import { parseEPerjadinV3 } from './parserV3';
+import { assessV4Finance, masterKeys, spdKey } from './draftV4';
 import { readApiResponse } from './apiClient';
 import { parseMasterCsv } from './masterCsv';
 
@@ -11,7 +12,6 @@ type PilotIndex = { sourceKey: string; idKegiatan?: string; nomorST?: string; no
 type PilotFile = { schemaVersion: number; source: string; collector: string; records: PilotEntry[]; index?: PilotIndex[] };
 type Feedback = Record<string, string>;
 const formatMoney = (value: number) => new Intl.NumberFormat('id-ID', { style: 'currency', currency: 'IDR', maximumFractionDigits: 0 }).format(value || 0);
-const accepted = /^(Dikirim|Disetujui(?: PPK)?|Dibayar|Selesai)$/i;
 
 function today() {
   return new Date().toLocaleDateString('id-ID', { day: '2-digit', month: '2-digit', year: 'numeric' }).replace(/\//g, '-');
@@ -36,14 +36,12 @@ export default function BatchImportV2({ endpoint, authIdToken = '', onClose }: {
 
   const records = useMemo(() => entries.map((entry, i) => {
     const parsed = parseEPerjadinV3(entry.rawText);
-    const key = parsed?.idKegiatan && parsed?.nomorSPD ? (parsed.idKegiatan + '|' + parsed.nomorSPD).toLowerCase() : 'invalid-' + i;
-    const sent = parsed?.components.filter((c) => accepted.test(c.status)).reduce((sum, c) => sum + c.nilaiRiil, 0) || 0;
-    const official = parsed?.totalPengeluaranRiil || 0;
+    const key = parsed?.idKegiatan && parsed?.nomorSPD ? spdKey(parsed.idKegiatan, parsed.nomorSPD) : 'invalid-' + i;
+    const { sent, sourceTotal: official, note: draftNote, issue } = assessV4Finance(parsed);
     const akun = findBudgetAccount(parsed?.kodeAkun || accounts[key] || '');
     const issues = [];
     if (!parsed?.idKegiatan || !parsed?.nomorSPD || !parsed?.peserta) issues.push('Identitas SPD belum terbaca');
-    if (!parsed?.components.length) issues.push('Rincian komponen belum terbaca');
-    if (!official || Math.abs(sent - official) >= 1) issues.push('Nilai komponen belum cocok');
+    if (issue) issues.push(issue);
     if (!akun) issues.push('Pilih akun anggaran');
     const presensiNotes = (entry.warnings || []).filter((w) => /presensi|tagging|geotag/i.test(w));
     const otherWarnings = (entry.warnings || []).filter((w) => !/presensi|tagging|geotag/i.test(w));
@@ -52,7 +50,7 @@ export default function BatchImportV2({ endpoint, authIdToken = '', onClose }: {
       ? 'Sumber belum menampilkan titik presensi.'
       : entry.presensiStatus === 'GAGAL_BACA' || presensiNotes.length
         ? 'Presensi perlu diperiksa atau diambil ulang.' : '';
-    return { key, parsed, sent, official, akun, issues, presensiNote, sourceUrl: entry.sourceUrl };
+    return { key, parsed, sent, official, draftNote, akun, issues, presensiNote, sourceUrl: entry.sourceUrl };
   }), [entries, accounts]);
 
   const uniqueRecords = useMemo(() => {
@@ -174,6 +172,7 @@ export default function BatchImportV2({ endpoint, authIdToken = '', onClose }: {
     try {
       const url = endpoint.trim();
       const dashboard = await masterSnapshot();
+      const keys = masterKeys(dashboard.data as unknown[]);
       const master = new Map<string, Record<string, unknown>>(
         (dashboard.data as Record<string, unknown>[]).map((r) => [
           String(r['Kunci SPD'] || '').toLowerCase().trim(), r
@@ -187,6 +186,9 @@ export default function BatchImportV2({ endpoint, authIdToken = '', onClose }: {
           nextFeedback[item.key] = 'Dilewati: data tidak lengkap'; skipped++; continue;
         }
         const current = master.get(item.key);
+        if (item.draftNote && keys.has(item.key)) {
+          nextFeedback[item.key] = 'Dilewati: draf tidak menimpa SPD yang sudah tercatat'; skipped++; continue;
+        }
         if (state.state === 'sama' || state.state === 'perlu-review') {
           nextFeedback[item.key] = 'Dilewati: tidak ada perubahan terkonfirmasi'; skipped++; continue;
         }
@@ -215,6 +217,7 @@ export default function BatchImportV2({ endpoint, authIdToken = '', onClose }: {
           uangMuka: p.uangMuka, totalPengeluaranRiil: item.official,
           kodeAkun: item.akun.kode, namaAkun: item.akun.nama,
           statusPJ: current ? String(current['Status Pertanggungjawaban'] || '') : 'Belum Lengkap', statusGeotag: geo?.status || 'Belum Dinilai',
+          ...(item.draftNote ? { kekuranganDokumen: item.draftNote } : {}),
           start: location(pts.start), clockIn: location(pts.clockIn),
           clockOut: location(pts.clockOut), end: location(pts.end),
           detailGeotag: p.geotags.map((g) => [g.hariTanggal,g.waktuTagging,g.wilayahTagging,g.lokasiTagging].join(' ')).join(' | '),
@@ -231,8 +234,9 @@ export default function BatchImportV2({ endpoint, authIdToken = '', onClose }: {
           });
           const payload = await readApiResponse(res);
           if (!payload.success) throw new Error(String(payload.message || 'Simpan ditolak'));
+          keys.add(item.key);
           success++;
-          nextFeedback[item.key] = current ? 'SPD diperbarui' : 'SPD baru tersimpan';
+          nextFeedback[item.key] = item.draftNote ? 'Tersimpan sebagai Belum Lengkap' : current ? 'SPD diperbarui' : 'SPD baru tersimpan';
         } catch (e) {
           failed++;
           nextFeedback[item.key] = 'Gagal: ' + (e instanceof Error ? e.message : String(e));
@@ -274,7 +278,7 @@ export default function BatchImportV2({ endpoint, authIdToken = '', onClose }: {
         </div>
       </div>}
       {!!entries.length && <>
-        <p className="mt-4 text-sm font-semibold">{uniqueRecords.length} SPD unik, {importable} siap secara keuangan, {uniqueRecords.length-importable} memerlukan perbaikan nilai atau identitas</p>
+        <p className="mt-4 text-sm font-semibold">{uniqueRecords.length} SPD unik, {importable} siap diperiksa untuk simpan, {uniqueRecords.length-importable} memerlukan perbaikan</p>
         <label className="mt-3 block text-xs font-semibold">Bandingkan secara lokal menggunakan ekspor CSV tab EPERJADIN_V4
           <input type="file" accept=".csv,text/csv" onChange={(e) => void loadLocalMaster(e.target.files?.[0])} className="mt-1 block w-full rounded-md border p-2 font-normal" />
         </label>
@@ -284,11 +288,13 @@ export default function BatchImportV2({ endpoint, authIdToken = '', onClose }: {
           {uniqueRecords.map((item) => <article key={item.key} className="rounded-lg border p-3 text-sm">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div><strong>{item.parsed?.nomorSPD || 'Nomor SPD tidak terbaca'}</strong><span className="ml-2 text-slate-500">{item.parsed?.peserta || ''}</span></div>
-              <span className={item.issues.length ? 'text-amber-700' : 'text-emerald-700'}>{item.issues.length ? 'Keuangan perlu tinjau' : 'Keuangan cocok'}</span>
+              <span className={item.issues.length || item.draftNote ? 'text-amber-700' : 'text-emerald-700'}>
+                {item.issues.length ? 'Perlu perbaikan' : item.draftNote ? 'Belum final' : 'Keuangan cocok'}
+              </span>
             </div>
             <p className="mt-1 text-slate-600">{item.parsed?.namaKegiatan || 'Kegiatan belum terbaca'}</p>
             {comparison[item.key] && <p className="mt-1 text-xs font-semibold text-blue-700">Master: {comparison[item.key].state.toUpperCase()} · {comparison[item.key].note}</p>}
-            {comparison[item.key]?.state === 'berubah' && <label className="mt-2 flex items-start gap-2 text-xs"><input type="checkbox" checked={Boolean(selectedUpdates[item.key])} onChange={(e) => {setSelectedUpdates((prev)=>({...prev,[item.key]:e.target.checked}));setReviewed(false);}} />Saya menyetujui pembaruan SPD ini setelah meneliti perubahannya.</label>}
+            {comparison[item.key]?.state === 'berubah' && !item.draftNote && <label className="mt-2 flex items-start gap-2 text-xs"><input type="checkbox" checked={Boolean(selectedUpdates[item.key])} onChange={(e) => {setSelectedUpdates((prev)=>({...prev,[item.key]:e.target.checked}));setReviewed(false);}} />Saya menyetujui pembaruan SPD ini setelah meneliti perubahannya.</label>}
             <p className="mt-1">Total resmi: {formatMoney(item.official)}. Komponen dihitung: {formatMoney(item.sent)}. {item.parsed?.components.length || 0} jenis biaya.</p>
             <label className="mt-2 block text-xs font-medium">Akun anggaran
               <select className="mt-1 w-full rounded-md border p-2 font-normal" value={item.parsed?.kodeAkun || accounts[item.key] || ''} onChange={(e) => {setAccounts((s)=>({...s,[item.key]:e.target.value}));setReviewed(false);}}>
@@ -297,6 +303,7 @@ export default function BatchImportV2({ endpoint, authIdToken = '', onClose }: {
               </select>
             </label>
             {!!item.issues.length && <p className="mt-2 text-xs text-amber-700">{item.issues.join(' · ')}</p>}
+            {item.draftNote && <p className="mt-2 text-xs text-amber-700">{item.draftNote}</p>}
             {!!item.presensiNote && <p className="mt-2 text-xs text-amber-700">Presensi: {item.presensiNote} Nilai keuangan tetap dapat diperiksa terpisah.</p>}
             {feedback[item.key] && <p className="mt-2 text-xs font-semibold text-blue-700">{feedback[item.key]}</p>}
           </article>)}

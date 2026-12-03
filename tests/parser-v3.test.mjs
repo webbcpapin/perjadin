@@ -30,6 +30,78 @@ function load(file) {
 }
 
 const { parseEPerjadinV3 } = load(path.join(root, 'v3/parserV3.ts'));
+const { assessV4Finance, draftInsertIssue, masterKeys, spdKey } = load(path.join(root, 'v3/draftV4.ts'));
+
+const draftSample = `Detail Pertanggungjawaban
+Nama Kegiatan
+Simulasi Perjalanan Dinas
+ID Kegiatan
+000000000000000000000028
+Nomor ST
+ST-28/UNIT.UJI/2026
+Rute 1
+Kota Contoh
+2 Desember 2026 (1 Hari)
+Uang Harian Dalam Kota
+Draft
+Total Nilai Riil
+Rp160.000,00
+Ringkasan
+Pelaksana SPD
+Pegawai Sintetis
+Nomor SPD
+SPD-28/000000-2026
+Uang Muka
+Rp0,00
+Total Pengeluaran Riil
+Rp160.000,00`;
+
+test('allows a new V4 draft with Rp160.000, preserves the source, and maps the note to existing columns', () => {
+  const parsed = parseEPerjadinV3(draftSample);
+  const fin = assessV4Finance(parsed);
+  assert.equal(fin.sourceTotal, 160000);
+  assert.equal(fin.sent, 0);
+  assert.equal(fin.delta, 160000);
+  assert.match(fin.note, /Draft \/ Belum Dikirim/);
+  assert.equal(fin.issue, '');
+  assert.equal(parsed.components[0].status, 'Draft');
+  const context = vm.createContext({});
+  vm.runInContext(fs.readFileSync(new URL('../Code_ePerjadin_V4.gs', import.meta.url), 'utf8'), context);
+  const row = context.buildSummaryObjectV4_(context.normalizePayloadV4_({
+    ...parsed, statusPJ: 'Belum Lengkap', kekuranganDokumen: fin.note, namaAkun: 'Akun sintetis',
+    tanggalInput: '03-12-2026', waktuRekamSumber: '2026-12-03T00:00:00.000Z',
+  }));
+  assert.equal(row['Total Pengeluaran Riil'], 160000);
+  assert.equal(row['Status Pertanggungjawaban'], 'Belum Lengkap');
+  assert.equal(row['Kekurangan Dokumen'], fin.note);
+});
+
+test('reads unmatched costs only for drafts or explicitly unfinished SPD, not unexplained submitted totals', () => {
+  const check = (raw) => assessV4Finance(parseEPerjadinV3(raw));
+  assert.equal(check(draftSample.replace('\nDraft\n', '\nBelum Kirim\n')).issue, '');
+  const zero = draftSample.replaceAll('Rp160.000,00', 'Rp0,00');
+  assert.equal(check(zero).issue, '');
+  assert.match(check(draftSample.replace('Total Pengeluaran Riil\nRp160.000,00', '')).issue, /belum terbaca/);
+  const submitted = draftSample.replace('Ringkasan\n', 'Ringkasan\nStatus SPD: Sudah Kirim\n');
+  assert.match(check(submitted).issue, /belum sesuai/);
+  const incomplete = draftSample.replace('Ringkasan\n', 'Ringkasan\nStatus SPD\nBelum Lengkap\n');
+  assert.match(check(incomplete).note, /^Belum Lengkap/);
+  const mixed = draftSample.replace('Ringkasan', 'Uang Taksi Asal\nDikirim\nTotal Nilai Riil\nRp60.000,00\nRingkasan')
+    .replace('Total Pengeluaran Riil\nRp160.000,00', 'Total Pengeluaran Riil\nRp220.000,00');
+  assert.equal(check(mixed).issue, '');
+  assert.match(check(mixed.replace('Rp220.000,00', 'Rp219.000,00')).issue, /belum sesuai/);
+  assert.equal(check(zero.replace('Ringkasan', 'Uang Taksi Asal\nDikirim\nTotal Nilai Riil\nRp60.000,00\nRingkasan')
+    .replace('Total Pengeluaran Riil\nRp0,00', 'Total Pengeluaran Riil\nRp60.000,00')).note, '');
+});
+
+test('draft insertion requires a checked snapshot and blocks existing SPD even with an inconsistent saved key', () => {
+  const key = spdKey('abc', 'SPD-28/000000-2026');
+  assert.match(draftInsertIssue(null, key), /Uji koneksi/);
+  assert.equal(draftInsertIssue(masterKeys([]), key), '');
+  const keys = masterKeys([{ 'Kunci SPD': 'old|bad', 'ID Kegiatan': 'ABC', 'Nomor SPD': 'SPD-28/000000-2026' }]);
+  assert.match(draftInsertIssue(keys, key), /sudah tercatat/);
+  assert.equal(draftInsertIssue(keys, spdKey('abc', 'SPD-29/000000-2026')), '');
+});
 
 const dailyOnlySample = `Detail Pertanggungjawaban
 Nama Kegiatan

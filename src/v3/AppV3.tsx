@@ -4,6 +4,7 @@ import '../index.css';
 import { budgetAccounts, findBudgetAccount } from '../data/perjadinAccounts';
 import { inferDestinationFromGeotags, selectRequiredGeotagPoints } from '../utils/geotagRules';
 import { parseEPerjadinV3 } from './parserV3';
+import { assessV4Finance, draftInsertIssue, masterKeys, spdKey } from './draftV4';
 import DashboardV4 from './DashboardV4';
 import BatchImportV2 from './BatchImportV2';
 import GoogleLoginV5 from './GoogleLoginV5';
@@ -19,6 +20,8 @@ const STATUS_PERTANGGUNGJAWABAN = [
   'Kekurangan Dokumen',
 ] as const;
 type StatusPertanggungjawaban = (typeof STATUS_PERTANGGUNGJAWABAN)[number];
+type MasterCheck = { endpoint: string; token: string; keys: Set<string>; checkedAt: number };
+const DRAFT_CHECK_MS = 5 * 60 * 1000;
 
 function rupiah(value: number) {
   return new Intl.NumberFormat('id-ID', {
@@ -56,6 +59,7 @@ export default function AppV3() {
   const [saving, setSaving] = useState(false);
   const [connectionStatus, setConnectionStatus] = useState<'idle' | 'checking' | 'ok' | 'error'>('idle');
   const [connectionMessage, setConnectionMessage] = useState('');
+  const [masterCheck, setMasterCheck] = useState<MasterCheck | null>(null);
   const [view, setView] = useState<'parser' | 'dashboard'>('dashboard');
   const [showBatch, setShowBatch] = useState(false);
   const [googleClientId, setGoogleClientId] = useState(() => localStorage.getItem('eperjadin_oauth_client_id') || '');
@@ -75,16 +79,17 @@ export default function AppV3() {
 
   const effectiveAccount = parsed?.kodeAkun || kodeAkun;
   const account = effectiveAccount ? findBudgetAccount(effectiveAccount) : undefined;
-  const totalKomponenDikirim = useMemo(() => {
-    if (!parsed) return 0;
-    return parsed.components
-      .filter((item) => /^(Dikirim|Disetujui|Dibayar|Selesai)$/i.test(item.status))
-      .reduce((sum, item) => sum + item.nilaiRiil, 0);
-  }, [parsed]);
-  const sourceTotal = parsed?.totalPengeluaranRiil || totalKomponenDikirim || 0;
-  const componentDelta = sourceTotal - totalKomponenDikirim;
+  const { sourceTotal, sent: totalKomponenDikirim, delta: componentDelta, note: draftNote, issue: financeIssue } =
+    useMemo(() => assessV4Finance(parsed), [parsed]);
+  const kunciSPD = spdKey(parsed?.idKegiatan, parsed?.nomorSPD);
   const uangHarian = parsed?.components.find((item) => /^Uang Harian\b/i.test(item.nama))?.nilaiRiil || 0;
-  const ready = Boolean(parsed?.idKegiatan && parsed?.nomorST && parsed?.peserta && parsed?.nomorSPD && sourceTotal > 0 && parsed.components.length > 0 && Math.abs(componentDelta) < 1 && account);
+  const localIssue = !parsed ? 'Detail pertanggungjawaban belum terbaca.'
+    : !parsed.idKegiatan || !parsed.nomorST || !parsed.peserta || !parsed.nomorSPD ? 'ID Kegiatan, Nomor ST, Nomor SPD, dan pelaksana wajib terbaca.'
+    : !account ? 'Pilih akun anggaran yang benar.' : financeIssue;
+  const checkedKeys = masterCheck?.endpoint === endpoint.trim() && masterCheck.token === googleIdToken ? masterCheck.keys : null;
+  const issue = localIssue || (draftNote ? draftInsertIssue(checkedKeys, kunciSPD) : '');
+  const ready = !issue;
+  const effectiveStatus = draftNote ? 'Belum Lengkap' : statusPJ;
 
   async function validateConnection() {
     const url = endpoint.trim();
@@ -94,6 +99,7 @@ export default function AppV3() {
       return;
     }
     setConnectionStatus('checking');
+    setMasterCheck(null);
     setConnectionMessage('Memeriksa koneksi database...');
     try {
       const response = await fetch(url, {
@@ -103,6 +109,7 @@ export default function AppV3() {
       });
       const payload = await parseApiPayload(response);
       if (!payload.success) throw new Error(payload.message || 'Koneksi database tidak berhasil.');
+      if (Array.isArray(payload.data)) setMasterCheck({ endpoint: url, token: googleIdToken, keys: masterKeys(payload.data), checkedAt: Date.now() });
       localStorage.setItem(WEBAPP_STORAGE_KEY, url);
       setConnectionStatus('ok');
       setConnectionMessage(`Koneksi ePerjadin V${payload.version || 4} aktif.`);
@@ -116,22 +123,21 @@ export default function AppV3() {
     setEndpoint(value);
     setConnectionStatus('idle');
     setConnectionMessage('');
+    setMasterCheck(null);
     setMessage('');
   }
 
   async function save() {
-    if (!parsed) return setMessage('Data belum terbaca. Paste Detail Pertanggungjawaban ePerjadin terlebih dahulu.');
-    if (!account) return setMessage('Akun belum teridentifikasi. Pilih akun yang benar sebelum menyimpan.');
-    if (!parsed.nomorSPD) return setMessage('Nomor SPD belum terbaca. Data tidak disimpan.');
-    if (!sourceTotal) return setMessage('Total Pengeluaran Riil belum terbaca. Data tidak disimpan.');
-    if (!parsed.components.length) return setMessage('Komponen biaya belum terbaca. Perbaiki data parsing sebelum menyimpan.');
-    if (Math.abs(componentDelta) >= 1) return setMessage('Total komponen belum sesuai dengan Total Pengeluaran Riil. Data tidak disimpan.');
+    if (issue || !parsed || !account || saving) return setMessage(issue || 'Data belum siap disimpan.');
+    if (draftNote && masterCheck && Date.now() - masterCheck.checkedAt >= DRAFT_CHECK_MS) {
+      setMasterCheck(null);
+      return setMessage('Hasil pemeriksaan Master sudah tidak terbaru. Uji koneksi kembali.');
+    }
 
     const points = geotag?.points || {};
     const detailGeotag = parsed.geotags
       .map((item) => `${item.hariTanggal} ${item.waktuTagging} ${item.wilayahTagging} ${item.lokasiTagging}`.trim())
       .join(' | ');
-    const kunciSPD = `${parsed.idKegiatan}|${parsed.nomorSPD}`.toLowerCase();
 
     const row = {
       kunciSPD,
@@ -157,7 +163,8 @@ export default function AppV3() {
       totalPengeluaranRiil: sourceTotal,
       kodeAkun: account.kode,
       namaAkun: account.nama,
-      statusPJ,
+      statusPJ: effectiveStatus,
+      ...(draftNote ? { kekuranganDokumen: draftNote } : {}),
       statusGeotag: geotag?.status || 'Belum Dinilai',
       start: points.start ? `${points.start.hariTanggal} ${points.start.waktuTagging} ${points.start.wilayahTagging}` : '',
       clockIn: points.clockIn ? `${points.clockIn.hariTanggal} ${points.clockIn.waktuTagging} ${points.clockIn.wilayahTagging}` : '',
@@ -195,8 +202,9 @@ export default function AppV3() {
       if (!payload.success) throw new Error(payload.message || 'Gagal menyimpan data.');
       setConnectionStatus('ok');
       setConnectionMessage('Koneksi ePerjadin V4 aktif.');
+      setMasterCheck((current) => current && { ...current, keys: new Set([...current.keys, kunciSPD]) });
       setMessage(
-        `Tersimpan. ${parsed.nomorSPD} | ${parsed.peserta} | ${rupiah(sourceTotal)} | ${parsed.components.length} komponen`,
+        `${draftNote ? 'Tersimpan sebagai Belum Lengkap.' : 'Tersimpan.'} ${parsed.nomorSPD} | ${parsed.peserta} | ${rupiah(sourceTotal)} | ${parsed.components.length} komponen`,
       );
     } catch (error) {
       setMessage(error instanceof Error ? error.message : String(error));
@@ -262,7 +270,7 @@ export default function AppV3() {
               <label className="text-xs font-medium text-slate-600">Apps Script Web App</label>
               <div className="mt-1 flex gap-2">
                 <input value={endpoint} onChange={(e) => updateEndpoint(e.target.value)} className="min-w-0 flex-1 rounded-md border px-3 py-2 text-xs" />
-                <button type="button" onClick={() => void validateConnection()} disabled={connectionStatus === 'checking'} className="inline-flex items-center gap-2 rounded-md border border-blue-700 px-3 py-2 text-xs font-medium text-blue-700 disabled:opacity-50">
+                <button type="button" onClick={() => void validateConnection()} disabled={saving || connectionStatus === 'checking'} className="inline-flex items-center gap-2 rounded-md border border-blue-700 px-3 py-2 text-xs font-medium text-blue-700 disabled:opacity-50">
                   <RefreshCw className={`h-3.5 w-3.5 ${connectionStatus === 'checking' ? 'animate-spin' : ''}`} />
                   Uji Koneksi
                 </button>
@@ -285,7 +293,7 @@ export default function AppV3() {
               </select>
               {!account && parsed && <p className="mt-2 text-xs text-amber-700">Kode akun tidak ada pada hasil copy. Pilih akun secara manual.</p>}
               <label className="mt-3 block text-xs font-medium text-slate-600">Status Pertanggungjawaban</label>
-              <select value={statusPJ} onChange={(e) => setStatusPJ(e.target.value as StatusPertanggungjawaban)} className="mt-1 w-full rounded-md border px-3 py-2 text-sm">
+              <select value={effectiveStatus} disabled={Boolean(draftNote)} onChange={(e) => setStatusPJ(e.target.value as StatusPertanggungjawaban)} className="mt-1 w-full rounded-md border px-3 py-2 text-sm">
                 {STATUS_PERTANGGUNGJAWABAN.map((status) => <option key={status}>{status}</option>)}
               </select>
             </section>
@@ -353,7 +361,8 @@ export default function AppV3() {
               {ready ? <CheckCircle2 className="mt-0.5 h-5 w-5 text-emerald-600" /> : <ShieldAlert className="mt-0.5 h-5 w-5 text-amber-600" />}
               <div>
                 <p className="text-sm font-semibold">{ready ? 'Data siap disimpan' : 'Lengkapi data terlebih dahulu'}</p>
-                <p className="text-xs text-slate-500">Nomor SPD, total pengeluaran, dan akun wajib tersedia. Seluruh komponen biaya disimpan terpisah.</p>
+                {issue && <p className="text-xs text-slate-600">{issue}</p>}
+                {draftNote && <p className="mt-1 text-xs font-medium text-amber-800">{draftNote}</p>}
               </div>
             </div>
             <button onClick={() => void save()} disabled={!ready || saving} className="inline-flex items-center justify-center gap-2 rounded-lg bg-blue-700 px-5 py-2.5 text-sm font-semibold text-white disabled:cursor-not-allowed disabled:bg-slate-300">
